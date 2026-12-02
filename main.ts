@@ -26,6 +26,12 @@
 // Long only, no clock, no randomness, no network. Every amount is an
 // integer (BigInt); every order carries max_slippage_bps 200. Two runs on
 // the same bars produce the same orders.
+//
+// One sizing rule matters: the replay decides each order as written, so
+// a buy over the cash left is refused outright instead of being cut
+// down. Buys are therefore sized against the cash still free after the
+// buys decided earlier in the same reply, and against the 50% weight
+// cap, and a partial sell under $1 is never sent.
 
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
@@ -58,6 +64,23 @@ for (const symbol of SYMBOLS) {
   perSymbol.set(symbol, { closes: [], entry: null, peak: null, tookProfit: false, cooldown: 0 });
 }
 
+// Cash already promised to buys decided earlier in this reply. The
+// harness decides each order as written: a buy over the cash left is
+// refused outright (insufficient_cash), not cut down to fit, so every
+// buy is sized against what is still free after the earlier symbols.
+let reservedCash = 0n;
+
+function cashLeft(state: BarsState): bigint {
+  const left = state.cash - reservedCash;
+  return left > 0n ? left : 0n;
+}
+
+function minBig(...values: bigint[]): bigint {
+  let best = values[0]!;
+  for (const value of values) if (value < best) best = value;
+  return best;
+}
+
 function rollingHigh(closes: readonly bigint[], span: number): bigint | null {
   const start = closes.length > span ? closes.length - span : 0;
   let high: bigint | null = null;
@@ -81,11 +104,13 @@ function decideSymbol(state: BarsState, symbol: string, barIndex: number): Order
   if (held === 0n) {
     if (barIndex > LOOKBACK_BARS && high !== null && close >= high && tracked.cooldown === 0) {
       const target = (state.equity * TARGET_WEIGHT_NUM) / TARGET_WEIGHT_DEN;
-      if (target >= MIN_NOTIONAL) {
+      const amount = minBig(target, cashLeft(state), state.weightRoom(symbol));
+      if (amount >= MIN_NOTIONAL) {
         tracked.entry = close;
         tracked.peak = close;
         tracked.tookProfit = false;
-        return [{ side: 'buy', symbol, notional_quote_units: target, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+        reservedCash += amount;
+        return [{ side: 'buy', symbol, notional_quote_units: amount, max_slippage_bps: MAX_SLIPPAGE_BPS }];
       }
     }
     return [];
@@ -97,12 +122,16 @@ function decideSymbol(state: BarsState, symbol: string, barIndex: number): Order
   const entry = tracked.entry;
   const peak = tracked.peak;
 
-  // First touch of 1.2% over entry: bank half the position.
+  // First touch of 1.2% over entry: bank half the position. A partial
+  // sell under $1 is refused (below_min_notional), so a dust position
+  // waits for the trailing stop, which sells everything instead.
   if (!tracked.tookProfit && close * TAKE_PROFIT_DEN >= entry * TAKE_PROFIT_NUM) {
     let half = held / 2n;
     if (half < 1n) half = 1n;
-    tracked.tookProfit = true;
-    return [{ side: 'sell', symbol, qty: half, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    if (half === held || state.value(symbol, half, close) >= MIN_NOTIONAL) {
+      tracked.tookProfit = true;
+      return [{ side: 'sell', symbol, qty: half, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    }
   }
   // 1% under the peak since entry: exit everything, sit out 15 bars.
   if (close * TRAIL_DEN < peak * TRAIL_NUM) {
@@ -115,16 +144,16 @@ function decideSymbol(state: BarsState, symbol: string, barIndex: number): Order
     const value = state.value(symbol, held, close);
     const target = (state.equity * TARGET_WEIGHT_NUM) / TARGET_WEIGHT_DEN;
     if (value * BAND_DEN < target * BAND_LOW_NUM && state.cash > MIN_NOTIONAL) {
-      const room = (state.cash * 9n) / 10n;
       const need = target - value;
-      const amount = room < need ? room : need;
+      const amount = minBig((state.cash * 9n) / 10n, need, cashLeft(state), state.weightRoom(symbol));
       if (amount >= MIN_NOTIONAL) {
+        reservedCash += amount;
         return [{ side: 'buy', symbol, notional_quote_units: amount, max_slippage_bps: MAX_SLIPPAGE_BPS }];
       }
     } else if (value * BAND_DEN > target * BAND_HIGH_NUM) {
       const excess = value - target;
       const qty = (excess * 1_000_000_000n) / close;
-      if (qty > 0n && qty < held) {
+      if (qty > 0n && qty < held && state.value(symbol, qty, close) >= MIN_NOTIONAL) {
         return [{ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
       }
     }
@@ -136,6 +165,7 @@ await runBars({
   onBatch(state) {
     // While warming up every order would be rejected: wait for the window.
     if (state.warmingUp) return [];
+    reservedCash = 0n;
     const barIndex = state.seq;
     const orders: OrderInput[] = [];
     for (const symbol of SYMBOLS) {
