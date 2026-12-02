@@ -21,7 +21,7 @@ Long-only, no leverage, no clock, no randomness, no network — every decision i
 
 ## Local results (frozen 24h dev window, 1,440 one-minute bars)
 
-- Net PnL: about **+$7.96** on $1,000 paper (22 fills, max drawdown ~1.0%)
+- Net PnL: **+$7.96** on $1,000 paper (22 fills, max drawdown 1.1%)
 - Buy-and-hold on the same window: +$1.96
 
 ## Run it
